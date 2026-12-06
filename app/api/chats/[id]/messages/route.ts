@@ -55,3 +55,10 @@ export async function POST(
     return new Response(JSON.stringify({ error: message }), { status: 500 });
   }
 }
+
+
+export async function PATCH(req: Request, { params }: { params: { id: string } }) {
+ const { messageId, feedback } = await req.json();
+ await sql`UPDATE messages SET feedback = ${feedback} WHERE id = ${messageId} AND chat_id = ${params.id}`;
+ return new Response("OK", { status: 200 });
+}

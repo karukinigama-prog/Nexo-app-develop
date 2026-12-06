@@ -1,0 +1,2 @@
+           <button onClick={() => updateFeedback(message.id, 'up')} className="p-1 hover:text-indigo-400"><ThumbsUp size={14} /></button>
+           <button onClick={() => updateFeedback(message.id, 'down')} className="p-1 hover:text-red-400"><ThumbsDown size={14} /></button>
