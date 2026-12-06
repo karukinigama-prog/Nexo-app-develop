@@ -198,3 +198,31 @@ export async function POST(req: NextRequest) {
     );
   }
 }
+
+const MAX_CONTENT_LENGTH = 8000;
+const MAX_MESSAGES = 40;
+
+function validateMessages(input: unknown): input is IncomingMessage[] {
+ if (!Array.isArray(input) || input.length === 0) return false;
+ if (input.length > MAX_MESSAGES) return false;
+ const allValid = input.every((m) => {
+   if (!m || typeof m !== "object") return false;
+   const { role, content } = m as IncomingMessage;
+   if (role !== "user" && role !== "assistant") return false;
+   if (typeof content !== "string") return false;
+   const trimmed = content.trim();
+   return trimmed.length > 0 && trimmed.length <= MAX_CONTENT_LENGTH;
+ });
+ if (!allValid) return false;
+ return (input[input.length - 1] as IncomingMessage).role === "user";
+}
+   if (!validateMessages(body.messages)) {
+     return new Response(
+       JSON.stringify({
+         error: "invalid_messages",
+         message:
+           "Message list is empty, malformed, too long, or does not end with a user message.",
+       }),
+       { status: 400, headers: { "Content-Type": "application/json" } }
+     );
+   }
