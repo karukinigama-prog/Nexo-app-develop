@@ -1,4 +1,4 @@
-# kyvorix-runner-version: 10
+# kyvorix-runner-version: 16
 name: KYVORIX Universal Environment Runner
 run-name: KYVORIX Environment ${{ inputs.job_id }}
 
@@ -219,6 +219,13 @@ jobs:
       - name: Enable Corepack
         run: corepack enable
 
+      - name: Cache browser automation driver
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/kyvorix-playwright
+          key: kyvorix-pw-1.49.1-${{ runner.os }}
+
       - name: Run KYVORIX tasks
         id: run
         shell: bash
@@ -226,6 +233,7 @@ jobs:
           KYVORIX_CALLBACK_URL: ${{ inputs.callback_url }}
           KYVORIX_CALLBACK_TOKEN: ${{ inputs.callback_token }}
           KYVORIX_PATCH_PATH: ${{ runner.temp }}/kyvorix-changes.patch
+          KYVORIX_PLAYWRIGHT_DIR: ${{ runner.temp }}/kyvorix-playwright
         run: |
           "${KYVORIX_ORCHESTRATOR_NODE:-node}" <<'NODE'
           "use strict";
@@ -252,7 +260,10 @@ jobs:
           for (const key of ["KYVORIX_CALLBACK_URL", "KYVORIX_CALLBACK_TOKEN", "KYVORIX_COMMAND", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL"]) delete childEnv[key];
 
           const SECRET_PATTERN = /(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g;
-          const mask = (text) => text.replace(SECRET_PATTERN, "***");
+          const mask = (text) => text
+            .replace(SECRET_PATTERN, "***")
+            .replace(/\b(vc[pkir]_[A-Za-z0-9]{20,}|sbp_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16})/g, "***")
+            .replace(/(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)[^\s"']+/gi, "          ***");
 
           // ---- live reporting ---------------------------------------------------------------
           const queue = [];
@@ -314,7 +325,7 @@ jobs:
 
           function step(name, command, status, conclusion) {
             if (!callbackUrl) return;
-            queue.push({ type: "step", name: name.slice(0, 120), command: String(command || "").slice(0, 300), status, conclusion });
+            queue.push({ type: "step", name: name.slice(0, 120), command: mask(String(command || "")).slice(0, 4000), status, conclusion });
           }
 
           function flush() {
@@ -683,8 +694,10 @@ jobs:
 
           // ---- live browser ---------------------------------------------------------------------
           // The server decides every action; this only carries it out and sends pictures back.
-          const BROWSE_FRAME_MS = 2500;
+          const BROWSE_FRAME_MS = 1200;
           const BROWSE_LIMIT_MS = 12 * 60 * 1000;
+          // Time spent paused or in the user's hands does not count, but the run never outlasts this.
+          const BROWSE_TOTAL_MS = 45 * 60 * 1000;
 
           function privateAddress(address) {
             if (address.includes(":")) return address === "::1" || address === "::" || /^(f[cd]|fe[89ab])/i.test(address) || (address.startsWith("::ffff:") && privateAddress(address.slice(7)));
@@ -703,29 +716,114 @@ jobs:
             return hostChecks.get(host);
           }
 
-          // Lists what can be used on the page and marks it with a number.
+          // Lists what can be used on the page (including same-origin iframes) and marks it with a number.
           function readPage() {
-            const nodes = Array.from(document.querySelectorAll("a[href],button,input,textarea,select,summary,[role=button],[role=link],[onclick]"));
+            const SELECTOR = "a[href],button,input,textarea,select,summary,[role=button],[role=link],[onclick]";
             const elements = [];
-            document.querySelectorAll("[data-kvx]").forEach((node) => node.removeAttribute("data-kvx"));
-            for (const node of nodes) {
-              if (elements.length >= 80) break;
-              const box = node.getBoundingClientRect();
-              if (box.width < 2 || box.height < 2 || box.bottom < 0 || box.top > innerHeight) continue;
-              const tag = node.tagName.toLowerCase();
-              const type = (node.getAttribute("type") || "").toLowerCase();
-              const fill = (node.getAttribute("autocomplete") || "").toLowerCase();
-              const secret = type === "password" || fill.startsWith("cc-") || fill === "one-time-code" || fill.includes("password");
-              const form = node.form || node.closest("form");
-              const sends = Boolean(form) && (form.getAttribute("method") || "get").toLowerCase() !== "get";
-              const submitter = (tag === "button" && type !== "button" && type !== "reset") || (tag === "input" && (type === "submit" || type === "image"));
-              const field = tag === "input" || tag === "textarea" || tag === "select";
-              const label = (node.getAttribute("aria-label") || (field ? (node.labels && node.labels[0] && node.labels[0].innerText) || node.getAttribute("placeholder") || node.getAttribute("name") : node.innerText) || node.getAttribute("value") || node.getAttribute("title") || "").replace(/\s+/g, " ").trim().slice(0, 100);
-              const i = elements.length;
-              node.setAttribute("data-kvx", String(i));
-              elements.push({ i, tag, type, label, secret, submits: sends && (submitter || (field && !secret)) });
+            const share = (value, whole) => Math.round(Math.min(1, Math.max(0, value / whole)) * 1000) / 1000;
+            function scanDoc(doc, offsetX, offsetY, frameIdx) {
+              try { doc.querySelectorAll("[data-kvx]").forEach((node) => node.removeAttribute("data-kvx")); } catch (e) { return; }
+              let nodes = [];
+              try { nodes = Array.from(doc.querySelectorAll(SELECTOR)); } catch (e) { return; }
+              for (const node of nodes) {
+                if (elements.length >= 100) break;
+                const box = node.getBoundingClientRect();
+                const left = box.left + offsetX;
+                const top = box.top + offsetY;
+                if (box.width < 2 || box.height < 2 || top + box.height < 0 || top > innerHeight) continue;
+                const tag = node.tagName.toLowerCase();
+                const type = (node.getAttribute("type") || "").toLowerCase();
+                const fill = (node.getAttribute("autocomplete") || "").toLowerCase();
+                const secret = type === "password" || fill.startsWith("cc-") || fill === "one-time-code" || fill.includes("password");
+                const form = node.form || node.closest("form");
+                const sends = Boolean(form) && (form.getAttribute("method") || "get").toLowerCase() !== "get";
+                const submitter = (tag === "button" && type !== "button" && type !== "reset") || (tag === "input" && (type === "submit" || type === "image"));
+                const field = tag === "input" || tag === "textarea" || tag === "select";
+                const label = (node.getAttribute("aria-label") || (field ? (node.labels && node.labels[0] && node.labels[0].innerText) || node.getAttribute("placeholder") || node.getAttribute("name") : node.innerText) || node.getAttribute("value") || node.getAttribute("title") || "").replace(/\s+/g, " ").trim().slice(0, 100);
+                const i = elements.length;
+                node.setAttribute("data-kvx", String(i));
+                const place = { x: share(left, innerWidth), y: share(top, innerHeight), w: share(box.width, innerWidth), h: share(box.height, innerHeight) };
+                const options = tag === "select"
+                  ? Array.from(node.options || []).slice(0, 8).map((o) => String(o.text || o.value || "").replace(/\s+/g, " ").trim().slice(0, 60)).filter(Boolean)
+                  : undefined;
+                elements.push({
+                  i, tag, type, label, secret, submits: sends && (submitter || (field && !secret)), box: place,
+                  ...(options && options.length ? { options } : {}),
+                  ...(frameIdx !== undefined ? { frameIdx } : {}),
+                });
+              }
             }
-            return { title: document.title, text: (document.body ? document.body.innerText : "").replace(/\n{3,}/g, "\n\n").slice(0, 4000), elements };
+            scanDoc(document, 0, 0, undefined);
+            const iframes = Array.from(document.querySelectorAll("iframe")).slice(0, 6);
+            iframes.forEach((frameEl, idx) => {
+              try {
+                const fDoc = frameEl.contentDocument;
+                if (!fDoc) return;
+                const rect = frameEl.getBoundingClientRect();
+                if (rect.width < 20 || rect.height < 20 || rect.bottom < 0 || rect.top > innerHeight) return;
+                scanDoc(fDoc, rect.left, rect.top, idx);
+              } catch (e) { /* cross-origin iframe */ }
+            });
+            const tools = Array.from((window.__kvxTools || new Map()).values()).slice(0, 20).map((tool) => ({ name: String(tool.name), description: String(tool.description || "").slice(0, 300), schema: JSON.stringify(tool.inputSchema || {}).slice(0, 800) }));
+            const scrollHeight = Math.max(innerHeight, (document.documentElement && document.documentElement.scrollHeight) || 0, (document.body && document.body.scrollHeight) || 0);
+            const scrollY = Math.max(0, window.scrollY || 0);
+            const maxScroll = Math.max(1, scrollHeight - innerHeight);
+            const scrollPct = scrollHeight <= innerHeight + 20 ? 100 : Math.min(100, Math.round((scrollY / maxScroll) * 100));
+            const hasModal = Boolean(document.querySelector('[role="dialog"], [aria-modal="true"], dialog[open]'));
+            const headings = Array.from(document.querySelectorAll("h1, h2, h3")).map((h) => (h.innerText || "").replace(/\s+/g, " ").trim().slice(0, 80)).filter(Boolean).slice(0, 6);
+            return {
+              title: document.title,
+              text: (document.body ? document.body.innerText : "").replace(/\n{3,}/g, "\n\n").slice(0, 4500),
+              elements,
+              tools,
+              meta: { scrollPct, scrollY: Math.round(scrollY), scrollHeight: Math.round(scrollHeight), hasModal, headings },
+            };
+          }
+
+          // Draws temporary Set-of-Mark numbered badges for the vision model ONLY (removed immediately after capture).
+          function drawMarks(elements) {
+            const old = document.getElementById("__kvx-som-overlay");
+            if (old) old.remove();
+            const root = document.createElement("div");
+            root.id = "__kvx-som-overlay";
+            root.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;";
+            for (const el of (elements || []).slice(0, 60)) {
+              if (!el || !el.box) continue;
+              const x = Math.round(el.box.x * innerWidth);
+              const y = Math.round(el.box.y * innerHeight);
+              const w = Math.max(4, Math.round(el.box.w * innerWidth));
+              const h = Math.max(4, Math.round(el.box.h * innerHeight));
+              const box = document.createElement("div");
+              box.style.cssText = "position:fixed;left:" + x + "px;top:" + y + "px;width:" + w + "px;height:" + h + "px;border:1.5px solid rgba(34,211,238,0.9);border-radius:3px;box-sizing:border-box;";
+              const badge = document.createElement("span");
+              badge.textContent = String(el.i);
+              badge.style.cssText = "position:fixed;left:" + Math.max(0, x) + "px;top:" + Math.max(0, y - 14) + "px;background:#0891b2;color:#fff;font:700 10px/12px ui-monospace,monospace;padding:1px 3px;border-radius:3px;box-shadow:0 1px 2px rgba(0,0,0,0.6);";
+              root.appendChild(box);
+              root.appendChild(badge);
+            }
+            document.documentElement.appendChild(root);
+          }
+          function clearMarks() {
+            const old = document.getElementById("__kvx-som-overlay");
+            if (old) old.remove();
+          }
+
+          // Collects the tools a page offers to agents (WebMCP).
+          function collectPageTools() {
+            const tools = new Map();
+            window.__kvxTools = tools;
+            const context = {
+              registerTool: async (tool, options) => {
+                if (!tool || typeof tool.execute !== "function") return;
+                tools.set(String(tool.name), tool);
+                if (options && options.signal) options.signal.addEventListener("abort", () => tools.delete(String(tool.name)));
+              },
+              unregisterTool: (name) => tools.delete(String(name)),
+              provideContext: (value) => { tools.clear(); for (const tool of (value && value.tools) || []) void context.registerTool(tool); },
+            };
+            for (const target of [document, navigator]) {
+              try { Object.defineProperty(target, "modelContext", { value: context, configurable: true }); } catch (error) { /* the browser has its own */ }
+            }
           }
 
           async function browse() {
@@ -747,60 +845,404 @@ jobs:
             }
             const browser = await playwright.chromium.launch({ executablePath: executable, headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
             let timer = null;
+            // Declared out here because the cleanup below needs it: a function declared inside "try" is not visible in "finally".
+            let stopCast = async () => {};
             try {
-              const context = await browser.newContext({ viewport: { width: 412, height: 800 }, isMobile: true, hasTouch: true });
+              const VIEWPORTS = {
+                mobile: { width: 412, height: 800, quality: 52 },
+                desktop: { width: 1280, height: 800, quality: 45 },
+              };
+              let viewportMode = "mobile";
+              let userControlling = false;
+              let cdpSession = null;
+              let cdpActive = false;
+              const context = await browser.newContext({ viewport: { width: VIEWPORTS.mobile.width, height: VIEWPORTS.mobile.height }, isMobile: true, hasTouch: true });
               await context.route("**/*", async (route) => {
                 let url;
                 try { url = new URL(route.request().url()); } catch (error) { return route.abort(); }
                 if (url.protocol === "data:" || url.protocol === "blob:") return route.continue();
                 return (url.protocol === "http:" || url.protocol === "https:") && (await hostAllowed(url.hostname)) ? route.continue() : route.abort();
               });
+              await context.addInitScript(collectPageTools);
               let page = await context.newPage();
-              context.on("page", (opened) => { page = opened; });
-              const picture = () => page.screenshot({ type: "jpeg", quality: 45, timeout: 5000 }).then((bytes) => (bytes.length <= SHOT_MAX_BYTES ? bytes.toString("base64") : null)).catch(() => null);
+
+              let realtime = null;
+              let realtimeSeq = 0;
+              let lastDbFrameAt = 0;
+              let movingFast = false;
+
+              async function broadcastRealtime(eventName, payload) {
+                if (!realtime || !realtime.url || !realtime.anonKey || !realtime.topic) return false;
+                try {
+                  const res = await fetch(realtime.url + "/realtime/v1/api/broadcast", {
+                    method: "POST",
+                    headers: {
+                      "Content-Type": "application/json",
+                      apikey: realtime.anonKey,
+                      Authorization: "Bearer " + realtime.anonKey,
+                    },
+                    body: JSON.stringify({ messages: [{ topic: realtime.topic, event: eventName, payload }] }),
+                    signal: AbortSignal.timeout(4000),
+                  });
+                  return res.ok;
+                } catch (error) {
+                  return false;
+                }
+              }
+
+              // Prefer compact WebP (25–40% smaller than JPEG) via CDP, falling back cleanly to JPEG.
+              const picture = async (preferWebp) => {
+                const cfg = VIEWPORTS[viewportMode] || VIEWPORTS.mobile;
+                const q = movingFast ? Math.max(32, cfg.quality - 14) : cfg.quality;
+                if (preferWebp && cdpSession) {
+                  try {
+                    const out = await cdpSession.send("Page.captureScreenshot", { format: "webp", quality: q });
+                    if (out && typeof out.data === "string" && out.data.length <= Math.floor((SHOT_MAX_BYTES * 4) / 3)) {
+                      return { data: out.data, mime: "image/webp" };
+                    }
+                  } catch (error) { /* fallback to jpeg */ }
+                }
+                const bytes = await page.screenshot({ type: "jpeg", quality: q, timeout: 5000 }).catch(() => null);
+                return bytes && bytes.length <= SHOT_MAX_BYTES ? { data: bytes.toString("base64"), mime: "image/jpeg" } : null;
+              };
+
+              const pictureBase64 = async (preferWebp) => {
+                const snap = await picture(preferWebp);
+                return snap ? snap.data : null;
+              };
+
+              const captureVisionShot = async (elements) => {
+                try {
+                  await page.evaluate(drawMarks, elements || []);
+                  const snap = await picture(true);
+                  return snap ? snap.data : null;
+                } catch (error) {
+                  return null;
+                } finally {
+                  await page.evaluate(clearMarks).catch(() => undefined);
+                }
+              };
+
+              const pageFingerprint = (base64, url) => {
+                const h = require("node:crypto").createHash("sha256");
+                h.update(String(url || ""));
+                h.update(String(base64 || "").slice(0, 24000));
+                h.update(String(base64 || "").slice(-12000));
+                return h.digest("hex").slice(0, 16);
+              };
+
+              const readTabs = () => {
+                return context.pages().slice(0, 10).map((p, i) => ({
+                  i,
+                  title: String(p.url() || "").slice(0, 60),
+                  url: String(p.url() || "").slice(0, 240),
+                  active: p === page,
+                }));
+              };
+
+              async function switchTab(index) {
+                const pages = context.pages();
+                const idx = Math.max(0, Math.min(pages.length - 1, Number(index) || 0));
+                if (!pages[idx] || pages[idx] === page) return;
+                page = pages[idx];
+                await page.bringToFront().catch(() => undefined);
+                await startScreencast();
+                const snap = await picture(true);
+                if (snap) queueFrame(snap.data, snap.mime);
+              }
+
+              async function saveLoginCookies() {
+                try {
+                  const state = await context.storageState();
+                  const raw = JSON.stringify(state);
+                  if (raw.length <= 180000) {
+                    await report({ type: "save_login", url: page.url(), storageState: raw });
+                    void broadcastRealtime("meta", { savedLogin: true, url: page.url(), tabs: readTabs() });
+                  }
+                } catch (error) { /* non-fatal */ }
+              }
+
+              // Single-flight latest-frame buffer: pushes directly via Supabase Realtime WebSocket when available,
+              // and falls back gracefully to throttled DB persistence so frames always arrive smoothly.
               let sendingFrame = false;
-              timer = setInterval(async () => {
-                if (sendingFrame) return;
+              let pendingFrame = null;
+              let lastFrame = "";
+              let lastSentAt = 0;
+
+              async function flushFrame() {
+                if (sendingFrame || !pendingFrame) return;
+                const minGap = userControlling ? 140 : 280;
+                const wait = minGap - (Date.now() - lastSentAt);
+                if (wait > 0) return;
+                const entry = pendingFrame;
+                pendingFrame = null;
+                if (!entry || entry.data === lastFrame || entry.data.length > Math.floor((SHOT_MAX_BYTES * 4) / 3) + 8) return;
                 sendingFrame = true;
-                try { const frame = await picture(); if (frame) await report({ type: "frame", frame, url: page.url() }); } catch (error) { /* the next one */ }
+                lastSentAt = Date.now();
+                try {
+                  realtimeSeq += 1;
+                  const pushed = realtime
+                    ? await broadcastRealtime("frame", {
+                        seq: realtimeSeq,
+                        mime: entry.mime || "image/jpeg",
+                        data: entry.data,
+                        url: page.url(),
+                        tabs: readTabs(),
+                        ts: Date.now(),
+                      })
+                    : false;
+                  const needDbSync = !pushed || Date.now() - lastDbFrameAt >= 2500;
+                  if (needDbSync) {
+                    const reply = await report({ type: "frame", frame: entry.data, url: page.url() });
+                    lastDbFrameAt = Date.now();
+                    if (reply && reply.action === "user" && Array.isArray(reply.inputs)) {
+                      for (const input of reply.inputs) {
+                        if (input && input.type === "viewport") await applyViewport(input.mode);
+                        else if (input && input.type === "tab") await switchTab(input.index);
+                      }
+                    }
+                  }
+                  lastFrame = entry.data;
+                } catch (error) { /* retry on next paint */ }
                 sendingFrame = false;
-              }, BROWSE_FRAME_MS);
+                if (pendingFrame) void flushFrame();
+              }
+
+              function queueFrame(base64, mime) {
+                if (!base64 || base64 === lastFrame) return;
+                pendingFrame = { data: base64, mime: mime || "image/jpeg" };
+                void flushFrame();
+              }
+
+              async function stopScreencast() {
+                cdpActive = false;
+                const old = cdpSession;
+                cdpSession = null;
+                if (old) {
+                  try { await old.send("Page.stopScreencast"); } catch (error) { /* ignore */ }
+                  try { await old.detach(); } catch (error) { /* ignore */ }
+                }
+              }
+
+              stopCast = stopScreencast;
+
+              async function startScreencast() {
+                await stopScreencast();
+                try {
+                  const cfg = VIEWPORTS[viewportMode] || VIEWPORTS.mobile;
+                  const session = await context.newCDPSession(page);
+                  cdpSession = session;
+                  session.on("Page.screencastFrame", (event) => {
+                    // Acknowledge immediately so Chromium keeps emitting frames smoothly.
+                    void session.send("Page.screencastFrameAck", { sessionId: event.sessionId }).catch(() => undefined);
+                    if (event && typeof event.data === "string") queueFrame(event.data, "image/jpeg");
+                  });
+                  await session.send("Page.startScreencast", {
+                    format: "jpeg",
+                    quality: cfg.quality,
+                    maxWidth: cfg.width,
+                    maxHeight: cfg.height,
+                    everyNthFrame: 1,
+                  });
+                  cdpActive = true;
+                } catch (error) {
+                  cdpActive = false;
+                }
+              }
+
+              async function applyViewport(mode) {
+                const nextMode = mode === "desktop" ? "desktop" : "mobile";
+                if (nextMode === viewportMode) return;
+                viewportMode = nextMode;
+                const cfg = VIEWPORTS[viewportMode];
+                await page.setViewportSize({ width: cfg.width, height: cfg.height }).catch(() => undefined);
+                await startScreencast();
+                const snap = await picture(true);
+                if (snap) queueFrame(snap.data, snap.mime);
+              }
+
+              context.on("page", (opened) => {
+                page = opened;
+                void startScreencast();
+              });
+
+              await startScreencast();
+              // Lightweight heartbeat/fallback: flushes any buffered CDP frame or falls back to screenshot() when CDP is unavailable.
+              timer = setInterval(async () => {
+                if (pendingFrame) { void flushFrame(); return; }
+                if (cdpActive) return;
+                const snap = await picture(true);
+                if (snap) queueFrame(snap.data, snap.mime);
+              }, 350);
+
+              const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+              async function smartWait(actionName, pressedEnter) {
+                if (actionName === "goto" || actionName === "back") {
+                  await Promise.race([
+                    page.waitForLoadState("networkidle").catch(() => undefined),
+                    pause(1500),
+                  ]);
+                  await pause(220);
+                } else if (actionName === "click" || (actionName === "type" && pressedEnter)) {
+                  await Promise.race([
+                    page.waitForLoadState("domcontentloaded").catch(() => undefined),
+                    pause(900),
+                  ]);
+                  await pause(280);
+                } else if (actionName === "scroll" || actionName === "type" || actionName === "wait") {
+                  await pause(260);
+                } else {
+                  await pause(300);
+                }
+              }
+              // A page that is still navigating throws while being read. Wait for it rather than telling the model it is empty.
+              async function readPageWhenReady() {
+                for (let attempt = 0; attempt < 4; attempt += 1) {
+                  try {
+                    const seen = await page.evaluate(readPage);
+                    if (seen.text || seen.elements.length || attempt === 3) return seen;
+                  } catch (error) {
+                    if (attempt === 3) log("The page could not be read: " + String(error && error.message ? error.message : error).split("\n")[0].slice(0, 200) + "\n");
+                  }
+                  await page.waitForLoadState("domcontentloaded", { timeout: 5000 }).catch(() => undefined);
+                  await pause(700);
+                }
+                return { title: "", text: "", elements: [], meta: {} };
+              }
+              // What the user did while in control. It is never logged: it can be a password.
+              async function userInput(input) {
+                const cfg = VIEWPORTS[viewportMode] || VIEWPORTS.mobile;
+                const size = page.viewportSize() || { width: cfg.width, height: cfg.height };
+                if (input.type === "tap") await page.mouse.click(input.x * size.width, input.y * size.height);
+                else if (input.type === "text") await page.keyboard.type(input.text, { delay: 12 });
+                else if (input.type === "key") await page.keyboard.press(input.key);
+                else if (input.type === "scroll") { movingFast = true; await page.mouse.wheel(0, input.direction === "up" ? -600 : 600); setTimeout(() => { movingFast = false; }, 600); }
+                else if (input.type === "back") await page.goBack({ timeout: 15000 });
+                else if (input.type === "forward") await page.goForward({ timeout: 15000 });
+                else if (input.type === "goto") await page.goto(input.url, { waitUntil: "domcontentloaded", timeout: 30000 });
+                else if (input.type === "viewport") await applyViewport(input.mode);
+                else if (input.type === "tab") await switchTab(input.index);
+                else if (input.type === "save_login") await saveLoginCookies();
+              }
 
               let command = await report({ type: "start" });
+              if (command && command.realtime) realtime = command.realtime;
+              // Restore optional user-saved login cookies for this origin (only when user opted in earlier).
+              if (command && typeof command.storageState === "string") {
+                try {
+                  const parsedState = JSON.parse(command.storageState);
+                  if (Array.isArray(parsedState.cookies) && parsedState.cookies.length > 0) {
+                    await context.addCookies(parsedState.cookies).catch(() => undefined);
+                  }
+                } catch (error) { /* ignore malformed saved state */ }
+              }
               const started = Date.now();
+              let held = 0;
               let failures = 0;
               while (command && command.action !== "stop" && !cancelledByServer) {
-                if (Date.now() - started > BROWSE_LIMIT_MS) { log("The browser time limit was reached.\n"); return 1; }
+                const total = Date.now() - started;
+                if (total - held > BROWSE_LIMIT_MS || total > BROWSE_TOTAL_MS) { log("The browser time limit was reached.\n"); return 1; }
                 let problem = "";
-                const target = () => page.locator('[data-kvx="' + Number(command.index) + '"]').first();
-                log("browser: " + command.action + "\n");
+                let toolResult = "";
+                const turnStarted = Date.now();
+                const holding = command.action === "hold";
+                const byUser = command.action === "user" || command.control === "user";
+                userControlling = byUser;
+                const resolveTarget = (index) => {
+                  const sel = '[data-kvx="' + Number(index) + '"]';
+                  const loc = page.locator(sel).first();
+                  return loc;
+                };
+                const clickOrFillInFrames = async (fn) => {
+                  const direct = resolveTarget(command.index);
+                  if (await direct.count().catch(() => 0)) return fn(direct);
+                  for (const frame of page.frames()) {
+                    if (frame === page.mainFrame()) continue;
+                    const loc = frame.locator('[data-kvx="' + Number(command.index) + '"]').first();
+                    if (await loc.count().catch(() => 0)) return fn(loc);
+                  }
+                  return fn(direct);
+                };
+                const beforeFp = (!holding && command.action !== "user" && command.action !== "wait")
+                  ? pageFingerprint(lastFrame, page.url())
+                  : null;
+                if (!holding && command.action !== "user") log("browser: " + command.action + "\n");
                 try {
                   if (command.action === "goto") await page.goto(command.url, { waitUntil: "domcontentloaded", timeout: 30000 });
-                  else if (command.action === "click") await target().click({ timeout: 8000 });
+                  else if (command.action === "click") await clickOrFillInFrames((loc) => loc.click({ timeout: 8000 }));
                   else if (command.action === "type") {
-                    await target().fill(String(command.text || ""), { timeout: 8000 });
-                    if (command.enter) await target().press("Enter");
-                  } else if (command.action === "scroll") await page.mouse.wheel(0, command.direction === "up" ? -600 : 600);
+                    await clickOrFillInFrames(async (loc) => {
+                      await loc.fill(String(command.text || ""), { timeout: 8000 });
+                      if (command.enter) await loc.press("Enter");
+                    });
+                  } else if (command.action === "select") {
+                    const val = String(command.value || "");
+                    await clickOrFillInFrames(async (loc) => {
+                      try { await loc.selectOption({ label: val }, { timeout: 6000 }); }
+                      catch (e) { await loc.selectOption(val, { timeout: 6000 }); }
+                    });
+                  } else if (command.action === "tab") await switchTab(command.index);
+                  else if (command.action === "scroll") { movingFast = true; await page.mouse.wheel(0, command.direction === "up" ? -600 : 600); setTimeout(() => { movingFast = false; }, 600); }
                   else if (command.action === "back") await page.goBack({ timeout: 15000 });
+                  else if (command.action === "tool") {
+                    toolResult = await page.evaluate(async ([name, args]) => {
+                      const tool = window.__kvxTools && window.__kvxTools.get(name);
+                      if (!tool) return "That tool is no longer on the page.";
+                      const value = await Promise.race([tool.execute(args, {}), new Promise((resolve) => setTimeout(() => resolve("The tool did not answer in time."), 15000))]);
+                      return String(typeof value === "string" ? value : JSON.stringify(value) || "").slice(0, 2000);
+                    }, [String(command.name), command.args || {}]);
+                  } else if (command.action === "user") {
+                    for (const input of command.inputs || []) await userInput(input);
+                  }
                 } catch (error) {
-                  problem = String(error && error.message ? error.message : error).split("\n")[0].slice(0, 200);
+                  problem = command.action === "user" ? "" : String(error && error.message ? error.message : error).split("\n")[0].slice(0, 200);
                 }
-                await new Promise((resolve) => setTimeout(resolve, command.action === "hold" ? 3000 : 1200));
+                if (byUser) await pause(200);
+                else if (holding) await pause(900);
+                else await smartWait(command.action, command.enter === true);
+                if (holding || command.action === "user") held += Date.now() - turnStarted;
                 try {
-                  const holding = command.action === "hold";
-                  const seen = holding ? { title: "", text: "", elements: [] } : await page.evaluate(readPage).catch(() => ({ title: "", text: "", elements: [] }));
-                  command = await report(Object.assign({ type: "observe", url: page.url(), error: problem, frame: await picture() }, seen));
+                  // While only waiting, the page is not read again, so the numbers of a held action stay valid.
+                  const seen = holding && !byUser
+                    ? { title: "", text: "", elements: [], meta: {}, held: true }
+                    : await readPageWhenReady();
+                  const tabs = readTabs();
+                  if (seen.meta && typeof seen.meta === "object") seen.meta.tabCount = tabs.length;
+                  const cleanSnap = await picture(true);
+                  const cleanFrame = cleanSnap ? cleanSnap.data : null;
+                  const afterFp = cleanFrame ? pageFingerprint(cleanFrame, page.url()) : null;
+                  const visualChanged = beforeFp && afterFp ? beforeFp !== afterFp : true;
+                  // Set-of-Mark numbered overlay ONLY on the screenshot sent to the vision model — never shown to the user.
+                  const visionFrame = !holding && !byUser && seen.elements && seen.elements.length > 0
+                    ? await captureVisionShot(seen.elements)
+                    : null;
+                  if (cleanSnap && realtime) {
+                    void broadcastRealtime("meta", { tabs, url: page.url(), visualChanged });
+                  }
+                  command = await report(Object.assign({
+                    type: "observe",
+                    url: page.url(),
+                    error: problem,
+                    toolResult,
+                    frame: cleanFrame,
+                    ...(visionFrame ? { visionFrame } : {}),
+                    tabs,
+                    visualChanged,
+                  }, seen));
+                  if (command && command.realtime) realtime = command.realtime;
                   failures = 0;
                 } catch (error) {
                   log("Could not reach KYVORIX: " + error.message + "\n");
                   failures += 1;
                   if (failures >= 3) return 1;
+                  await pause(2000);
                   command = { action: "wait" };
                 }
               }
               return cancelledByServer || (command && command.failed) ? 1 : 0;
             } finally {
               if (timer) clearInterval(timer);
+              await stopCast().catch(() => undefined);
               await browser.close().catch(() => undefined);
             }
           }
@@ -824,7 +1266,7 @@ jobs:
             "durable-missions": { name: "Verify KYVORIX durable missions", display: "pnpm test:durable-missions", run: () => exec("pnpm", ["test:durable-missions"]) },
             browse: { name: "Live browser", display: "carry out the goal in a real browser", run: browse },
             screenshot: { name: "Capture app screenshots", display: "start the app, open pages in Chrome, save mobile + desktop screenshots", run: screenshots },
-            command: { name: "Run command", display: userCommand.split("\n")[0], run: () => exec("bash", ["-e", "-o", "pipefail", "-c", userCommand], userCommand) },
+            command: { name: "Run command", display: userCommand, run: () => exec("bash", ["-e", "-o", "pipefail", "-c", userCommand], userCommand) },
             push: { name: "Prepare changes to push", display: "git add -A && git diff --cached --binary", run: preparePush },
           };
 
@@ -913,7 +1355,7 @@ jobs:
           git checkout -B "$KYVORIX_PUSH_BRANCH"
           report "Applying the confirmed changes to $KYVORIX_PUSH_BRANCH"
           git apply --index --binary "$RUNNER_TEMP/kyvorix-changes/kyvorix-changes.patch" || { REPORT_STATUS=completed REPORT_CONCLUSION=failure report "The changes could not be applied."; exit 1; }
-          git commit -m "${KYVORIX_PUSH_MESSAGE:-KYVORIX: apply confirmed changes}"
+          git commit -m "${KYVORIX_PUSH_MESSAGE:-KYVORIX: apply confirmed changes}" -m "Co-Authored-By: KYVORIX AI <noreply@nexo-app-delta.vercel.app>"
           if git push origin "HEAD:refs/heads/$KYVORIX_PUSH_BRANCH"; then
             REPORT_STATUS=completed REPORT_CONCLUSION=success report "Pushed $(git rev-parse --short HEAD) to $KYVORIX_PUSH_BRANCH."
           else
